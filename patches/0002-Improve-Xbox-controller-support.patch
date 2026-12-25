@@ -1,0 +1,135 @@
+From 7275497e5da134b7813ab40c22b129240fbaf310 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 04:41:56 +0000
+Subject: [PATCH 2/3] Improve Xbox controller support
+
+Handle layouts used when the system has no key layout for the controller,
+add a stick dead zone and open the emulator menu with L3+R3.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VbxN9ZK6ZN9teYMXAyXy8F
+---
+ .../play/EmulatorActivity.java                |  2 +-
+ .../play/GamepadHandler.java                  | 60 +++++++++++++++++--
+ 2 files changed, 57 insertions(+), 5 deletions(-)
+
+diff --git a/Source/ui_android/java/com/virtualapplications/play/EmulatorActivity.java b/Source/ui_android/java/com/virtualapplications/play/EmulatorActivity.java
+index f6510933..49f96235 100644
+--- a/Source/ui_android/java/com/virtualapplications/play/EmulatorActivity.java
++++ b/Source/ui_android/java/com/virtualapplications/play/EmulatorActivity.java
+@@ -24,7 +24,7 @@ public class EmulatorActivity extends Activity
+ 	private TextView _profileTextView;
+ 	private boolean _surfaceCreated = false;
+ 	private boolean _activityRunning = false;
+-	private final GamepadHandler _gamepadHandler = new GamepadHandler();
++	private final GamepadHandler _gamepadHandler = new GamepadHandler(() -> this._drawerFragment.openDrawer());
+ 	protected EmulatorDrawerFragment _drawerFragment;
+ 
+ 	public static void RegisterPreferences(Context context)
+diff --git a/Source/ui_android/java/com/virtualapplications/play/GamepadHandler.java b/Source/ui_android/java/com/virtualapplications/play/GamepadHandler.java
+index 8754cf32..34f7ee8a 100644
+--- a/Source/ui_android/java/com/virtualapplications/play/GamepadHandler.java
++++ b/Source/ui_android/java/com/virtualapplications/play/GamepadHandler.java
+@@ -11,18 +11,37 @@ public class GamepadHandler
+ {
+ 	private static final float TRIGGER_THRESHOLD = 0.5f;
+ 	private static final float HAT_THRESHOLD = 0.5f;
++	private static final float STICK_DEADZONE = 0.12f;
++	private static final int VENDOR_MICROSOFT = 0x045E;
++
++	private final Runnable _menuRequested;
+ 
+ 	//Buttons have up to two sources (key events and axes), a button is pressed if any of them is active.
+ 	private final boolean[] _keyState = new boolean[InputManagerConstants.MAX];
+ 	private final boolean[] _axisState = new boolean[InputManagerConstants.MAX];
+ 
++	public GamepadHandler(Runnable menuRequested)
++	{
++		_menuRequested = menuRequested;
++	}
++
+ 	public boolean onKeyEvent(KeyEvent event)
+ 	{
+ 		int action = event.getAction();
+ 		if(action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
+ 		int button = getButtonForKey(event.getKeyCode());
++		if(event.getKeyCode() == KeyEvent.KEYCODE_BACK && isXboxController(event.getDevice()))
++		{
++			//The View button of some Xbox controllers is reported as BACK when the system has no layout for them
++			button = InputManagerConstants.BUTTON_SELECT;
++		}
+ 		if(button == -1) return false;
+ 		setState(_keyState, button, action == KeyEvent.ACTION_DOWN);
++		if(_keyState[InputManagerConstants.BUTTON_L3] && _keyState[InputManagerConstants.BUTTON_R3])
++		{
++			releaseAll();
++			_menuRequested.run();
++		}
+ 		return true;
+ 	}
+ 
+@@ -31,10 +50,12 @@ public class GamepadHandler
+ 		if(!event.isFromSource(InputDevice.SOURCE_JOYSTICK)) return false;
+ 		if(event.getActionMasked() != MotionEvent.ACTION_MOVE) return false;
+ 
+-		InputManager.setAxisState(InputManagerConstants.ANALOG_LEFT_X, event.getAxisValue(MotionEvent.AXIS_X));
+-		InputManager.setAxisState(InputManagerConstants.ANALOG_LEFT_Y, event.getAxisValue(MotionEvent.AXIS_Y));
+-		InputManager.setAxisState(InputManagerConstants.ANALOG_RIGHT_X, event.getAxisValue(MotionEvent.AXIS_Z));
+-		InputManager.setAxisState(InputManagerConstants.ANALOG_RIGHT_Y, event.getAxisValue(MotionEvent.AXIS_RZ));
++		boolean swapped = hasSwappedAxes(event.getDevice());
++		setStick(InputManagerConstants.ANALOG_LEFT_X, InputManagerConstants.ANALOG_LEFT_Y,
++				event.getAxisValue(MotionEvent.AXIS_X), event.getAxisValue(MotionEvent.AXIS_Y));
++		setStick(InputManagerConstants.ANALOG_RIGHT_X, InputManagerConstants.ANALOG_RIGHT_Y,
++				event.getAxisValue(swapped ? MotionEvent.AXIS_RX : MotionEvent.AXIS_Z),
++				event.getAxisValue(swapped ? MotionEvent.AXIS_RY : MotionEvent.AXIS_RZ));
+ 
+ 		//Many controllers only report the d-pad and the triggers as axes
+ 		float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
+@@ -46,6 +67,12 @@ public class GamepadHandler
+ 
+ 		float l2 = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE));
+ 		float r2 = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
++		if(swapped)
++		{
++			//Z and RZ are centered axes, a released trigger reads -1
++			l2 = (event.getAxisValue(MotionEvent.AXIS_Z) + 1) / 2;
++			r2 = (event.getAxisValue(MotionEvent.AXIS_RZ) + 1) / 2;
++		}
+ 		setState(_axisState, InputManagerConstants.BUTTON_L2, l2 > TRIGGER_THRESHOLD);
+ 		setState(_axisState, InputManagerConstants.BUTTON_R2, r2 > TRIGGER_THRESHOLD);
+ 
+@@ -67,6 +94,31 @@ public class GamepadHandler
+ 		}
+ 	}
+ 
++	private static boolean isXboxController(InputDevice device)
++	{
++		return (device != null) && (device.getVendorId() == VENDOR_MICROSOFT) &&
++				device.supportsSource(InputDevice.SOURCE_GAMEPAD);
++	}
++
++	//Without a system layout, wired Xbox controllers have triggers on Z/RZ and the right stick on RX/RY
++	private static boolean hasSwappedAxes(InputDevice device)
++	{
++		return isXboxController(device) &&
++				device.getMotionRange(MotionEvent.AXIS_RX) != null &&
++				device.getMotionRange(MotionEvent.AXIS_RY) != null &&
++				device.getMotionRange(MotionEvent.AXIS_LTRIGGER) == null &&
++				device.getMotionRange(MotionEvent.AXIS_BRAKE) == null;
++	}
++
++	private static void setStick(int axisX, int axisY, float x, float y)
++	{
++		float length = (float)Math.sqrt(x * x + y * y);
++		//Rescale so that there's no jump at the edge of the dead zone
++		float scale = (length <= STICK_DEADZONE) ? 0 : (length - STICK_DEADZONE) / ((1 - STICK_DEADZONE) * length);
++		InputManager.setAxisState(axisX, Math.max(-1, Math.min(1, x * scale)));
++		InputManager.setAxisState(axisY, Math.max(-1, Math.min(1, y * scale)));
++	}
++
+ 	private void setState(boolean[] source, int button, boolean pressed)
+ 	{
+ 		if(source[button] == pressed) return;
+-- 
+2.43.0
+

@@ -1,0 +1,475 @@
+From d648920a7d33be8ed32fdacfa58965982566ed4b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 04:11:43 +0000
+Subject: [PATCH 1/3] Improve Fire TV and Android TV support
+
+Hide the virtual pad by default on TVs, handle d-pad and trigger axes,
+L3/R3 and TV remotes, scan app-specific games folders, and allow
+restricting the built ABIs with -PplayAbis.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VbxN9ZK6ZN9teYMXAyXy8F
+---
+ .../play/EmulatorActivity.java                |  71 ++--------
+ .../play/GamepadHandler.java                  | 126 ++++++++++++++++++
+ .../play/MainActivity.java                    |  72 ++++++++--
+ .../com/virtualapplications/play/TvUtils.java |  17 +++
+ build_android/build.gradle                    |   3 +-
+ build_android/src/main/res/values/strings.xml |   6 +
+ 6 files changed, 220 insertions(+), 75 deletions(-)
+ create mode 100644 Source/ui_android/java/com/virtualapplications/play/GamepadHandler.java
+ create mode 100644 Source/ui_android/java/com/virtualapplications/play/TvUtils.java
+
+diff --git a/Source/ui_android/java/com/virtualapplications/play/EmulatorActivity.java b/Source/ui_android/java/com/virtualapplications/play/EmulatorActivity.java
+index 0c5ebc5b..f6510933 100644
+--- a/Source/ui_android/java/com/virtualapplications/play/EmulatorActivity.java
++++ b/Source/ui_android/java/com/virtualapplications/play/EmulatorActivity.java
+@@ -1,6 +1,7 @@
+ package com.virtualapplications.play;
+ 
+ import android.app.*;
++import android.content.Context;
+ import android.content.Intent;
+ import android.os.*;
+ 
+@@ -23,12 +24,13 @@ public class EmulatorActivity extends Activity
+ 	private TextView _profileTextView;
+ 	private boolean _surfaceCreated = false;
+ 	private boolean _activityRunning = false;
++	private final GamepadHandler _gamepadHandler = new GamepadHandler();
+ 	protected EmulatorDrawerFragment _drawerFragment;
+ 
+-	public static void RegisterPreferences()
++	public static void RegisterPreferences(Context context)
+ 	{
+ 		SettingsManager.registerPreferenceBoolean(PREF_EMU_GENERAL_SHOWFPS, false);
+-		SettingsManager.registerPreferenceBoolean(PREF_EMU_GENERAL_SHOWVIRTUALPAD, true);
++		SettingsManager.registerPreferenceBoolean(PREF_EMU_GENERAL_SHOWVIRTUALPAD, !TvUtils.isTv(context));
+ 	}
+ 
+ 	@Override
+@@ -172,6 +174,7 @@ public class EmulatorActivity extends Activity
+ 	public void onPause()
+ 	{
+ 		super.onPause();
++		_gamepadHandler.releaseAll();
+ 		_activityRunning = false;
+ 		updateVirtualMachineState();
+ 	}
+@@ -198,55 +201,9 @@ public class EmulatorActivity extends Activity
+ 		{
+ 			return super.dispatchKeyEvent(event);
+ 		}
+-		int action = event.getAction();
+-		if(action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)
++		if(_gamepadHandler.onKeyEvent(event))
+ 		{
+-			boolean pressed = action == KeyEvent.ACTION_DOWN;
+-			switch(event.getKeyCode())
+-			{
+-			case KeyEvent.KEYCODE_DPAD_UP:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_UP, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_DPAD_DOWN:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_DOWN, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_DPAD_LEFT:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_LEFT, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_DPAD_RIGHT:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_RIGHT, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_A:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_CROSS, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_B:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_CIRCLE, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_X:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_SQUARE, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_Y:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_TRIANGLE, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_L1:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_L1, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_L2:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_L2, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_R1:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_R1, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_R2:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_R2, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_START:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_START, pressed);
+-				return true;
+-			case KeyEvent.KEYCODE_BUTTON_SELECT:
+-				InputManager.setButtonState(InputManagerConstants.BUTTON_SELECT, pressed);
+-				return true;
+-			}
++			return true;
+ 		}
+ 		//Log.w(Constants.TAG, String.format("Key event %d, device id %d.", event.getKeyCode(), event.getDeviceId()));
+ 		return super.dispatchKeyEvent(event);
+@@ -255,18 +212,9 @@ public class EmulatorActivity extends Activity
+ 	@Override
+ 	public boolean dispatchGenericMotionEvent(MotionEvent event)
+ 	{
+-		int action = event.getActionMasked();
+-		if(action == MotionEvent.ACTION_MOVE)
++		if(!_drawerFragment.isDrawerOpened() && _gamepadHandler.onMotionEvent(event))
+ 		{
+-			float lx = event.getAxisValue(MotionEvent.AXIS_X);
+-			float ly = event.getAxisValue(MotionEvent.AXIS_Y);
+-			float rx = event.getAxisValue(MotionEvent.AXIS_Z);
+-			float ry = event.getAxisValue(MotionEvent.AXIS_RZ);
+-			InputManager.setAxisState(InputManagerConstants.ANALOG_LEFT_X, lx);
+-			InputManager.setAxisState(InputManagerConstants.ANALOG_LEFT_Y, ly);
+-			InputManager.setAxisState(InputManagerConstants.ANALOG_RIGHT_X, rx);
+-			InputManager.setAxisState(InputManagerConstants.ANALOG_RIGHT_Y, ry);
+-			//Log.w(Constants.TAG, String.format("lx: %f, ly: %f, rx: %f, ry: %f", lx, ly, rx, ry));
++			return true;
+ 		}
+ 		return super.dispatchGenericMotionEvent(event);
+ 	}
+@@ -280,6 +228,7 @@ public class EmulatorActivity extends Activity
+ 		}
+ 		else
+ 		{
++			_gamepadHandler.releaseAll();
+ 			_drawerFragment.openDrawer();
+ 		}
+ 	}
+diff --git a/Source/ui_android/java/com/virtualapplications/play/GamepadHandler.java b/Source/ui_android/java/com/virtualapplications/play/GamepadHandler.java
+new file mode 100644
+index 00000000..8754cf32
+--- /dev/null
++++ b/Source/ui_android/java/com/virtualapplications/play/GamepadHandler.java
+@@ -0,0 +1,126 @@
++package com.virtualapplications.play;
++
++import android.view.InputDevice;
++import android.view.KeyEvent;
++import android.view.MotionEvent;
++
++/**
++ * Maps physical controllers and TV remotes to the emulated DualShock 2.
++ */
++public class GamepadHandler
++{
++	private static final float TRIGGER_THRESHOLD = 0.5f;
++	private static final float HAT_THRESHOLD = 0.5f;
++
++	//Buttons have up to two sources (key events and axes), a button is pressed if any of them is active.
++	private final boolean[] _keyState = new boolean[InputManagerConstants.MAX];
++	private final boolean[] _axisState = new boolean[InputManagerConstants.MAX];
++
++	public boolean onKeyEvent(KeyEvent event)
++	{
++		int action = event.getAction();
++		if(action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
++		int button = getButtonForKey(event.getKeyCode());
++		if(button == -1) return false;
++		setState(_keyState, button, action == KeyEvent.ACTION_DOWN);
++		return true;
++	}
++
++	public boolean onMotionEvent(MotionEvent event)
++	{
++		if(!event.isFromSource(InputDevice.SOURCE_JOYSTICK)) return false;
++		if(event.getActionMasked() != MotionEvent.ACTION_MOVE) return false;
++
++		InputManager.setAxisState(InputManagerConstants.ANALOG_LEFT_X, event.getAxisValue(MotionEvent.AXIS_X));
++		InputManager.setAxisState(InputManagerConstants.ANALOG_LEFT_Y, event.getAxisValue(MotionEvent.AXIS_Y));
++		InputManager.setAxisState(InputManagerConstants.ANALOG_RIGHT_X, event.getAxisValue(MotionEvent.AXIS_Z));
++		InputManager.setAxisState(InputManagerConstants.ANALOG_RIGHT_Y, event.getAxisValue(MotionEvent.AXIS_RZ));
++
++		//Many controllers only report the d-pad and the triggers as axes
++		float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
++		float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
++		setState(_axisState, InputManagerConstants.BUTTON_LEFT, hatX < -HAT_THRESHOLD);
++		setState(_axisState, InputManagerConstants.BUTTON_RIGHT, hatX > HAT_THRESHOLD);
++		setState(_axisState, InputManagerConstants.BUTTON_UP, hatY < -HAT_THRESHOLD);
++		setState(_axisState, InputManagerConstants.BUTTON_DOWN, hatY > HAT_THRESHOLD);
++
++		float l2 = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE));
++		float r2 = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
++		setState(_axisState, InputManagerConstants.BUTTON_L2, l2 > TRIGGER_THRESHOLD);
++		setState(_axisState, InputManagerConstants.BUTTON_R2, r2 > TRIGGER_THRESHOLD);
++
++		//Consuming the event also prevents the system from synthesizing d-pad keys from the left stick
++		return true;
++	}
++
++	//Must be called when input stops being routed to the game, otherwise held buttons would remain stuck
++	public void releaseAll()
++	{
++		for(int i = InputManagerConstants.BUTTON_UP; i < InputManagerConstants.MAX; i++)
++		{
++			setState(_keyState, i, false);
++			setState(_axisState, i, false);
++		}
++		for(int i = InputManagerConstants.ANALOG_LEFT_X; i <= InputManagerConstants.ANALOG_RIGHT_Y; i++)
++		{
++			InputManager.setAxisState(i, 0);
++		}
++	}
++
++	private void setState(boolean[] source, int button, boolean pressed)
++	{
++		if(source[button] == pressed) return;
++		boolean before = _keyState[button] || _axisState[button];
++		source[button] = pressed;
++		boolean after = _keyState[button] || _axisState[button];
++		if(before != after)
++		{
++			InputManager.setButtonState(button, after);
++		}
++	}
++
++	private static int getButtonForKey(int keyCode)
++	{
++		switch(keyCode)
++		{
++		case KeyEvent.KEYCODE_DPAD_UP:
++			return InputManagerConstants.BUTTON_UP;
++		case KeyEvent.KEYCODE_DPAD_DOWN:
++			return InputManagerConstants.BUTTON_DOWN;
++		case KeyEvent.KEYCODE_DPAD_LEFT:
++			return InputManagerConstants.BUTTON_LEFT;
++		case KeyEvent.KEYCODE_DPAD_RIGHT:
++			return InputManagerConstants.BUTTON_RIGHT;
++		case KeyEvent.KEYCODE_BUTTON_A:
++		case KeyEvent.KEYCODE_DPAD_CENTER: //Remote
++			return InputManagerConstants.BUTTON_CROSS;
++		case KeyEvent.KEYCODE_BUTTON_B:
++		case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD: //Remote
++			return InputManagerConstants.BUTTON_CIRCLE;
++		case KeyEvent.KEYCODE_BUTTON_X:
++		case KeyEvent.KEYCODE_MEDIA_REWIND: //Remote
++			return InputManagerConstants.BUTTON_SQUARE;
++		case KeyEvent.KEYCODE_BUTTON_Y:
++			return InputManagerConstants.BUTTON_TRIANGLE;
++		case KeyEvent.KEYCODE_BUTTON_L1:
++			return InputManagerConstants.BUTTON_L1;
++		case KeyEvent.KEYCODE_BUTTON_L2:
++			return InputManagerConstants.BUTTON_L2;
++		case KeyEvent.KEYCODE_BUTTON_THUMBL:
++			return InputManagerConstants.BUTTON_L3;
++		case KeyEvent.KEYCODE_BUTTON_R1:
++			return InputManagerConstants.BUTTON_R1;
++		case KeyEvent.KEYCODE_BUTTON_R2:
++			return InputManagerConstants.BUTTON_R2;
++		case KeyEvent.KEYCODE_BUTTON_THUMBR:
++			return InputManagerConstants.BUTTON_R3;
++		case KeyEvent.KEYCODE_BUTTON_START:
++		case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: //Remote
++			return InputManagerConstants.BUTTON_START;
++		case KeyEvent.KEYCODE_BUTTON_SELECT:
++			return InputManagerConstants.BUTTON_SELECT;
++		default:
++			return -1;
++		}
++	}
++}
+diff --git a/Source/ui_android/java/com/virtualapplications/play/MainActivity.java b/Source/ui_android/java/com/virtualapplications/play/MainActivity.java
+index 5996d459..606ceb16 100644
+--- a/Source/ui_android/java/com/virtualapplications/play/MainActivity.java
++++ b/Source/ui_android/java/com/virtualapplications/play/MainActivity.java
+@@ -27,6 +27,7 @@ import android.view.View;
+ import android.widget.*;
+ import android.widget.GridView;
+ 
++import java.io.File;
+ import java.net.URLDecoder;
+ import java.nio.charset.StandardCharsets;
+ import java.text.*;
+@@ -72,7 +73,7 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
+ 		currentOrientation = getResources().getConfiguration().orientation;
+ 
+ 		ThemeManager.applyTheme(this, toolbar);
+-		if(isAndroidTV(this))
++		if(TvUtils.isTv(this))
+ 		{
+ 			setContentView(R.layout.tele);
+ 		}
+@@ -129,7 +130,7 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
+ 		NativeInterop.setAssetManager(getAssets());
+ 		NativeInterop.setContentResolver(getApplicationContext().getContentResolver());
+ 
+-		EmulatorActivity.RegisterPreferences();
++		EmulatorActivity.RegisterPreferences(this);
+ 
+ 		if(!NativeInterop.isVirtualMachineCreated())
+ 		{
+@@ -240,6 +241,23 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
+ 
+ 	private void displayFolderPicker()
+ 	{
++		if(TvUtils.isTv(this))
++		{
++			//TV devices usually don't have a usable document picker
++			StringBuilder message = new StringBuilder(getString(R.string.tv_games_folder_message));
++			for(File gamesDir : getAppGamesDirs())
++			{
++				message.append("\n\n").append(gamesDir.getAbsolutePath());
++			}
++			new AlertDialog.Builder(this)
++					.setTitle(R.string.tv_games_folder_title)
++					.setMessage(message)
++					.setPositiveButton(R.string.tv_games_folder_rescan, (dialog, id) -> prepareFileListView(false))
++					.setNegativeButton(android.R.string.cancel, null)
++					.create()
++					.show();
++			return;
++		}
+ 		try
+ 		{
+ 			Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+@@ -447,6 +465,35 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
+ 		}
+ 	}
+ 
++	//App specific folders (internal storage and USB drives) are accessible on all
++	//Android versions without any permission or document picker
++	private List<File> getAppGamesDirs()
++	{
++		List<File> result = new ArrayList<>();
++		for(File dir : getExternalFilesDirs("games"))
++		{
++			if(dir != null) result.add(dir);
++		}
++		return result;
++	}
++
++	private void scanAppGamesDir(File dir)
++	{
++		File[] files = dir.listFiles();
++		if(files == null) return;
++		for(File file : files)
++		{
++			if(file.isDirectory())
++			{
++				scanAppGamesDir(file);
++			}
++			else
++			{
++				BootablesInterop.tryRegisterBootable(file.getAbsolutePath());
++			}
++		}
++	}
++
+ 	private void scanContentFolder(DocumentFile folderDoc)
+ 	{
+ 		for(DocumentFile fileDoc : folderDoc.listFiles())
+@@ -524,6 +571,12 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
+ 				}
+ 			}
+ 
++			updateProgressText(getString(R.string.search_games_scan_folders));
++			for(File gamesDir : getAppGamesDirs())
++			{
++				scanAppGamesDir(gamesDir);
++			}
++
+ 			List<UriPermission> uriPermissions = getContentResolver().getPersistedUriPermissions();
+ 			if(!uriPermissions.isEmpty())
+ 			{
+@@ -534,11 +587,11 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
+ 					DocumentFile folderDoc = DocumentFile.fromTreeUri(MainActivity.this, uriPermission.getUri());
+ 					scanContentFolder(folderDoc);
+ 				}
+-
+-				updateProgressText(getString(R.string.search_games_fetching_titles));
+-				BootablesInterop.fetchGameTitles();
+ 			}
+ 
++			updateProgressText(getString(R.string.search_games_fetching_titles));
++			BootablesInterop.fetchGameTitles();
++
+ 			updateProgressText(getString(R.string.search_games_fetching));
+ 			Bootable[] bootables = getBootables(sortMethod);
+ 
+@@ -574,7 +627,7 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
+ 		if(gameGrid != null)
+ 		{
+ 			gameGrid.setAdapter(null);
+-			if(isAndroidTV(this))
++			if(TvUtils.isTv(this))
+ 			{
+ 				gameGrid.setOnItemClickListener((parent, v, position, id) -> v.performClick());
+ 			}
+@@ -620,13 +673,6 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
+ 		}
+ 	}
+ 
+-	private boolean isAndroidTV(Context context)
+-	{
+-		UiModeManager uiModeManager = (UiModeManager)
+-				context.getSystemService(Context.UI_MODE_SERVICE);
+-		return uiModeManager.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+-	}
+-
+ 	public void prepareFileListView(boolean retainList)
+ 	{
+ 		prepareFileListView(retainList, false);
+diff --git a/Source/ui_android/java/com/virtualapplications/play/TvUtils.java b/Source/ui_android/java/com/virtualapplications/play/TvUtils.java
+new file mode 100644
+index 00000000..b5b5f7ed
+--- /dev/null
++++ b/Source/ui_android/java/com/virtualapplications/play/TvUtils.java
+@@ -0,0 +1,17 @@
++package com.virtualapplications.play;
++
++import android.app.UiModeManager;
++import android.content.Context;
++import android.content.res.Configuration;
++
++public class TvUtils
++{
++	private static final String FEATURE_FIRE_TV = "amazon.hardware.fire_tv";
++
++	public static boolean isTv(Context context)
++	{
++		UiModeManager uiModeManager = (UiModeManager)context.getSystemService(Context.UI_MODE_SERVICE);
++		return (uiModeManager.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) ||
++				context.getPackageManager().hasSystemFeature(FEATURE_FIRE_TV);
++	}
++}
+diff --git a/build_android/build.gradle b/build_android/build.gradle
+index 2b13dd9f..f8581fa7 100644
+--- a/build_android/build.gradle
++++ b/build_android/build.gradle
+@@ -52,7 +52,8 @@ android {
+ 			}
+ 			ndkVersion "29.0.14206865"
+ 			ndk {
+-				abiFilters 'armeabi-v7a', 'x86', 'x86_64', 'arm64-v8a'
++				//Use -PplayAbis=armeabi-v7a to build only for Fire TV devices (32-bit userland)
++				abiFilters(*(project.findProperty('playAbis') ?: 'armeabi-v7a,x86,x86_64,arm64-v8a').split(','))
+ 			}
+ 		}
+ 	}
+diff --git a/build_android/src/main/res/values/strings.xml b/build_android/src/main/res/values/strings.xml
+index cbbc4d76..17409408 100644
+--- a/build_android/src/main/res/values/strings.xml
++++ b/build_android/src/main/res/values/strings.xml
+@@ -140,6 +140,12 @@
+ 		<item>10</item>
+ 	</string-array>
+ 
++	<!-- TV -->
++
++	<string name="tv_games_folder_title">Add Games</string>
++	<string name="tv_games_folder_message">Copy your game images (iso, chd, cso, cue+bin, elf) to one of these folders, then choose Rescan:</string>
++	<string name="tv_games_folder_rescan">Rescan</string>
++
+ 	<!-- Emulator Drawer -->
+ 
+ 	<string name="emulator_drawer_exit">Exit</string>
+-- 
+2.43.0
+

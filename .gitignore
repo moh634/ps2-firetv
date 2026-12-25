@@ -1,0 +1,14 @@
+# Signing keys must never be published
+*.keystore
+*.jks
+
+*.apk
+*.log
+/Play/
+/android-sdk/
+# Game images and BIOS files
+*.iso
+*.chd
+*.cso
+*.bin
+*.cue

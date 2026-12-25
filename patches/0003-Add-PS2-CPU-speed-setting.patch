@@ -1,0 +1,125 @@
+From 2896b3948669a9ec069c07b3266183078d5e8226 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 06:20:37 +0000
+Subject: [PATCH 3/3] Add PS2 CPU speed setting
+
+Lets slower devices run the EE at a reduced clock while video, IOP and
+audio timing stay unchanged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VbxN9ZK6ZN9teYMXAyXy8F
+---
+ Source/PS2VM.cpp                                     | 10 ++++++++--
+ Source/PS2VM_Preferences.h                           |  1 +
+ build_android/src/main/res/values/donottranslate.xml |  7 +++++++
+ build_android/src/main/res/values/strings.xml        |  9 +++++++++
+ build_android/src/main/res/xml/preferences_emu.xml   | 11 +++++++++++
+ 5 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/Source/PS2VM.cpp b/Source/PS2VM.cpp
+index 5c8ded91..fbc23dd6 100644
+--- a/Source/PS2VM.cpp
++++ b/Source/PS2VM.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <cstdio>
+ #include <exception>
+ #include <memory>
+@@ -93,6 +94,7 @@ CPS2VM::CPS2VM()
+ 	Framework::PathUtils::EnsurePathExists(GetStateDirectoryPath());
+ 
+ 	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE, true);
++	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_EE_SPEED, 100);
+ 	ReloadFrameRateLimit();
+ 
+ 	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT, 100);
+@@ -240,8 +242,12 @@ void CPS2VM::ReloadFrameRateLimit()
+ 	m_frameLimiter.SetFrameRate(limitFrameRate ? vRefreshRate : 0);
+ 
+ 	//At 1x scale, IOP runs 8 times slower than EE
+-	uint32 eeFreqScaled = PS2::EE_CLOCK_FREQ * m_eeFreqScaleNumerator / m_eeFreqScaleDenominator;
+-	m_iopTickStep = (m_eeTickStep / 8) * m_eeFreqScaleDenominator / m_eeFreqScaleNumerator;
++	//EE speed (in percent) can be lowered to reduce the load on slower host CPUs
++	uint64 eeSpeed = std::clamp(CAppConfig::GetInstance().GetPreferenceInteger(PREF_PS2_EE_SPEED), 25, 100);
++	uint64 eeFreqScaleNumerator = m_eeFreqScaleNumerator * eeSpeed;
++	uint64 eeFreqScaleDenominator = m_eeFreqScaleDenominator * 100ULL;
++	uint32 eeFreqScaled = static_cast<uint32>(PS2::EE_CLOCK_FREQ * eeFreqScaleNumerator / eeFreqScaleDenominator);
++	m_iopTickStep = static_cast<int>((m_eeTickStep / 8) * eeFreqScaleDenominator / eeFreqScaleNumerator);
+ 
+ 	m_hblankTicksTotal = eeFreqScaled / hRefreshRate;
+ 
+diff --git a/Source/PS2VM_Preferences.h b/Source/PS2VM_Preferences.h
+index 3d6d6aeb..5d7ffc2d 100644
+--- a/Source/PS2VM_Preferences.h
++++ b/Source/PS2VM_Preferences.h
+@@ -13,6 +13,7 @@
+ #define PREF_PS2_ARCADE_IO_SERVER_PORT ("ps2.arcade.ioserver.port")
+ 
+ #define PREF_PS2_LIMIT_FRAMERATE ("ps2.limitframerate")
++#define PREF_PS2_EE_SPEED ("ps2.eespeed")
+ 
+ #define PREF_AUDIO_SPUBLOCKCOUNT ("audio.spublockcount")
+ 
+diff --git a/build_android/src/main/res/values/donottranslate.xml b/build_android/src/main/res/values/donottranslate.xml
+index a626c8c2..c8f4093a 100644
+--- a/build_android/src/main/res/values/donottranslate.xml
++++ b/build_android/src/main/res/values/donottranslate.xml
+@@ -34,6 +34,13 @@
+ 		<item>1</item>
+ 	</string-array>
+ 
++	<string-array name="pref_emu_general_ee_speed_values">
++		<item>100</item>
++		<item>75</item>
++		<item>60</item>
++		<item>50</item>
++	</string-array>
++
+ 	<string-array name="pref_emu_video_res_factor_values">
+ 		<item>1</item>
+ 		<item>2</item>
+diff --git a/build_android/src/main/res/values/strings.xml b/build_android/src/main/res/values/strings.xml
+index 17409408..8ca6ef8b 100644
+--- a/build_android/src/main/res/values/strings.xml
++++ b/build_android/src/main/res/values/strings.xml
+@@ -119,6 +119,15 @@
+ 		<item>Vulkan (Experimental)</item>
+ 	</string-array>
+ 
++	<string name="pref_emu_general_ee_speed_title">PS2 CPU Speed</string>
++
++	<string-array name="pref_emu_general_ee_speed_entries">
++		<item>100% (Default)</item>
++		<item>75% (Heavy games)</item>
++		<item>60%</item>
++		<item>50% (May cause glitches)</item>
++	</string-array>
++
+ 	<string-array name="pref_emu_video_res_factor_entries">
+ 		<item>1x</item>
+ 		<item>2x</item>
+diff --git a/build_android/src/main/res/xml/preferences_emu.xml b/build_android/src/main/res/xml/preferences_emu.xml
+index fc6cb5b3..087afcc3 100644
+--- a/build_android/src/main/res/xml/preferences_emu.xml
++++ b/build_android/src/main/res/xml/preferences_emu.xml
+@@ -25,6 +25,17 @@
+             android:summary="@string/pref_emu_general_limit_frame_rate_summary"
+             android:title="@string/pref_emu_general_limit_frame_rate_title"
+             app:iconSpaceReserved="false" />
++
++        <ListPreference
++            android:defaultValue="100"
++            android:entries="@array/pref_emu_general_ee_speed_entries"
++            android:entryValues="@array/pref_emu_general_ee_speed_values"
++            android:key="ps2.eespeed"
++            android:negativeButtonText="@null"
++            android:positiveButtonText="@null"
++            android:title="@string/pref_emu_general_ee_speed_title"
++            app:iconSpaceReserved="false"
++            app:useSimpleSummaryProvider="true" />
+     </PreferenceCategory>
+ 
+     <PreferenceCategory
+-- 
+2.43.0
+
